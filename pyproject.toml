@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "scft-radial-morph"
+version = "0.1.0"
+description = "Spherical Gaussian-chain self-consistent field theory and radial morphology"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["numpy>=2.0", "scipy>=1.14"]
+
+[project.optional-dependencies]
+cuda12 = ["cupy-cuda12x[ctk]>=13.6; sys_platform == 'linux'"]
+cuda13 = ["cupy-cuda13x>=14; sys_platform == 'linux'"]
+
+[tool.uv]
+conflicts = [[{extra = "cuda12"}, {extra = "cuda13"}]]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/scft_radial_morph"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/examples", "/README.md", "/pyproject.toml", "/uv.lock"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["cuda: optional CUDA tests"]
