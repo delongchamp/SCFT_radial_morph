@@ -8,9 +8,9 @@ import pytest
 from scipy.special import spherical_jn
 
 from scft_radial_morph import (
-    AxialBond, Block, Chain, ImposedDensity, Interaction, Problem, RadialGrid,
+    AxialBond, BatchOptions, Block, Chain, ImposedDensity, Interaction, Problem, RadialGrid,
     SolveFailure, SolverOptions, Species, SphereCase, SphereContact, contact_populations,
-    load_restart, midpoint_moments, radial_tensor, save_restart, solve_many, solve_problem,
+    load_restart, midpoint_moments, plan_memory, radial_tensor, save_restart, solve_many, solve_problem,
 )
 from scft_radial_morph.backend import get_backend
 from scft_radial_morph.contour import propagate
@@ -225,6 +225,52 @@ def test_cuda_stream_batch_order_and_lifetime():
         np.testing.assert_allclose(again.to_radial_v1()["Qrr"].get(), cpu["Qrr"][1:], atol=5e-8, rtol=2e-7)
 
 
+@pytest.mark.cuda
+def test_cuda_factored_lanes_against_serial_and_under_forced_tiling():
+    import os
+    if os.environ.get("SCFT_TEST_CUDA") != "1":
+        pytest.skip("Set SCFT_TEST_CUDA=1 to run CUDA tests")
+    cp = pytest.importorskip("cupy")
+    cases = [sphere(case_id="high", radius_nm=12., train_J=12.),
+             sphere(case_id="neutral"), sphere(case_id="mid", radius_nm=16., train_J=2.)]
+    stream = cp.cuda.Stream(non_blocking=True)
+    common = dict(backend="cupy", precision="float64", stream=stream,
+                  options=SolverOptions(check_every=1))
+    reference = solve_many(cases, **common, batch_options=BatchOptions(mode="serial"))
+    mask = solve_many(cases, **common, batch_options=BatchOptions(mode="batched", profile=True))
+    assert mask.batch_profile.launch_widths["propagation"][3] > 1
+    assert mask.batch_profile.launch_widths["midpoint"] == {3: 1}
+
+    forced_options = BatchOptions(mode="batched", tile_cases=2, lane_policy="regroup", profile=True)
+    budget = plan_memory(cases, retain_histories=False, options=common["options"],
+                         batch_options=replace(forced_options, tile_cases=1)).estimated_bytes
+    forced = solve_many(cases, **common, batch_options=forced_options,
+                        memory_budget_bytes=budget, retain_histories=False)
+    assert forced.memory_plan.estimated_bytes == budget
+    assert forced.batch_profile.launch_widths["midpoint"] == {1: 3}
+    fallback_case = sphere(case_id="negative", train_J=-.5)
+    fallback = solve_many([fallback_case, cases[0]], **common, batch_options=BatchOptions(profile=True))
+    assert fallback.batch_profile.launch_widths["midpoint"] == {1: 1}
+    assert fallback.to_radial_v1()["case_ids"] == ("negative", "high")
+
+    stream.synchronize()
+    for original, batched in zip(reference.cases, mask.cases, strict=True):
+        a, b = original.solution, batched.solution
+        for attr in ("fields_kbt", "phi"):
+            np.testing.assert_allclose(getattr(a, attr).get(), getattr(b, attr).get(), atol=3e-8)
+        original_chain, batched_chain = a.chains[0], b.chains[0]
+        np.testing.assert_allclose(original_chain.transfers[0].matrix.get(),
+                                   batched_chain.transfers[0].matrix.get(), atol=3e-12, rtol=3e-13)
+        for attr in ("log_partition", "site_profiles"):
+            np.testing.assert_allclose(getattr(original_chain.history, attr).get(),
+                                       getattr(batched_chain.history, attr).get(), atol=3e-9)
+    serial = reference.to_radial_v1()
+    for actual in (mask.to_radial_v1(), forced.to_radial_v1()):
+        assert actual["case_ids"] == serial["case_ids"]
+        for key in ("r_nm", "phi", "M", "Grr", "Qrr"):
+            np.testing.assert_allclose(actual[key].get(), serial[key].get(), atol=3e-9)
+
+
 def test_multiblock_json_round_trip():
     grid = RadialGrid(.2, 5)
     end = tuple(np.linspace(.1, .5, grid.cells))
@@ -242,8 +288,6 @@ def test_large_continuation_step_and_memory_budget():
     opts = dict(backend="numpy", precision="float64")
     neutral = solve_many([a], **opts)
     cold = solve_many([b], **opts)
-    from scft_radial_morph import plan_memory
-
     w = plan_memory([b], retain_histories=False, reserve_bytes=1024)
     with pytest.raises(MemoryError, match="Estimated array storage"):
         solve_many([b], retain_histories=False, memory_budget_bytes=w.estimated_bytes-1,

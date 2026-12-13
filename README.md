@@ -33,7 +33,26 @@ Distances are in nm. There are `N-1` links for `N` sites and the component stand
 
 The exchange preserves the case and material axes even for a singleton, uses float64 contiguous arrays, and keeps site fraction separate from link moments. `M` and `Grr` are deposited with one shell-volume measure, then `Qrr = Grr/M` on `M > 1e-12`. The accompanying core and exterior are isotropic and filled by the sphere and polymer respectively. Use `owner.radial_buckets()` for unequal numbers of knots or material labels. Names and case IDs are opaque. If any case fails pressure convergence, the exchange raises `SolveFailure` with the failing case IDs. Use `owner.cases` to inspect the residuals and best available fields.
 
-With `backend="cupy"`, use the current CUDA stream or pass `stream=`. Call `owner.wait_on(consumer)` before using the returned arrays from a different stream on that device. The consumer keeps a reference to the payload for its work. Host checks read scalar convergence summaries every `SolverOptions.check_every` updates and at finalization. Use `retain_histories=False` for compact sweeps, `plan_memory` for the array estimate, and `memory_budget_bytes` with `reserve_bytes` to budget workspace alongside a consumer. The estimate covers arrays and excludes the CUDA context, vendor workspace, and pool fragmentation. Spherical cases are processed in serial device tiles and combined in input order within each output bucket.
+### CUDA sweeps
+
+With `backend="cupy"`, compatible `legacy_shell` sphere cases run simultaneously in FP64 on the current CUDA device. Case rows share a Gaussian matrix on the surface-relative mesh. Each row carries its own radius factors, boundary correction, contact strength, pressure fields, and Anderson coefficients. Propagation uses a contour-by-case-by-radius history, and the midpoint kernel deposits moments for multiple cases in the same launch. Each case freezes independently at its pressure tolerance. Cases are combined in input order within each output bucket.
+
+The default scheduler groups equal pressure and midpoint dimensions and reduces the tile width to fit available memory, up to 512 cases per tile. The serial solver handles general boundaries, negative `train_J`, single-site chains, and legacy truncation edges that coincide with a mesh step. Use `BatchOptions(mode="serial")` to run the reference explicitly, or `mode="batched"` to require the batched stencil for every case. A warm start must use the same pressure mesh, chain, and density target. To continue in J, pass the previous `Solution` for each diameter under its next case ID in `warm_starts`.
+
+Pass `stream=` or use the current CUDA stream. Call `owner.wait_on(consumer)` before using the returned arrays from a different stream on that device and keep a reference to the payload until the consumer completes. Convergence is tested on the device after each residual evaluation. A host check every `SolverOptions.check_every` updates decides when to compact or stop a tile. Finalization copies pressure diagnostics in bulk and returns device-resident fields and midpoint results.
+
+```python
+from scft_radial_morph import BatchOptions, plan_memory, solve_many
+
+batch = BatchOptions(profile=True)
+plan = plan_memory(cases, batch_options=batch, retain_histories=False)
+owner = solve_many(cases, backend="cupy", precision="float64",
+                   retain_histories=False, batch_options=batch)
+morphology = owner.to_radial_v1()
+print(owner.batch_profile.launch_widths)
+```
+
+`BatchOptions` also accepts `tile_cases` and a `lane_policy` of `mask`, `compact`, or `regroup`. Profiling reports stream-event times by stage, observed case widths, and the number of convergence checks. Use `retain_histories=False` for compact sweeps and `memory_budget_bytes` with `reserve_bytes` to budget array workspace alongside a consumer. The estimate excludes the CUDA context, vendor workspace, and pool fragmentation.
 
 ## Physical problems and extensions
 

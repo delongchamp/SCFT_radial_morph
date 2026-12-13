@@ -47,18 +47,7 @@ class SphereContact:
             raise ValueError("Contact requires positive geometry and |J| ≤ 100")
 
     def prepare(self, r_nm: Any, xp: Any) -> Any:
-        r = r_nm
-        score = xp.zeros_like(r)
-        divisor = xp.where(r > 0, r, 1)
-        for shell, count in enumerate((96, 48, 8), 1):
-            distance = self.step_nm * sqrt(shell)
-            fraction = ((self.radius_nm - r + distance)
-                        * (self.radius_nm + r - distance)) / (4 * divisor * distance)
-            overlap = xp.where(r + distance <= self.radius_nm, 1.0,
-                               xp.where(xp.abs(r - distance) >= self.radius_nm,
-                                        0.0, xp.clip(fraction, 0, 1)))
-            score += count * overlap
-        return score / 152
+        return sphere_contact_score(r_nm, self.radius_nm, self.step_nm, xp)
 
     def pair(self, prepared: Any, target: Any, source: Any) -> Any:
         if self.strength == 0:
@@ -67,6 +56,20 @@ class SphereContact:
         if self.strength < 0:
             return (1 - contact) + exp(self.strength) * contact
         return 1.0 + expm1(self.strength) * contact
+
+
+def sphere_contact_score(r, radius, step, xp):
+    """The same 26-neighbor score on scalar or batched shell geometry."""
+    score = xp.zeros_like(r)
+    divisor = xp.where(r > 0, r, 1)
+    for shell, count in enumerate((96, 48, 8), 1):
+        distance = step * sqrt(shell)
+        fraction = ((radius - r + distance) * (radius + r - distance)) / (4 * divisor * distance)
+        overlap = xp.where(r + distance <= radius, 1.0,
+                           xp.where(xp.abs(r - distance) >= radius,
+                                    0.0, xp.clip(fraction, 0, 1)))
+        score += count * overlap
+    return score / 152
 
 
 @dataclass(frozen=True)

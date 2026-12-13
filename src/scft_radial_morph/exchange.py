@@ -8,6 +8,7 @@ import numpy as np
 from scipy.special import erfc
 
 from .backend import get_backend
+from .batch import BatchOptions, BatchProfile, Profiler, batch_key, retained_bytes, solve_shells, workspace_bytes
 from .observables import Moments, _moments
 from .physics import SphereContact
 from .problem import Block, Chain, ImposedDensity, Problem, RadialGrid, SolverOptions, Species, positive
@@ -47,6 +48,9 @@ class SphereCase:
             raise ValueError("Supply two distinct material IDs")
         if not isfinite(self.reporter_cut_nm):
             raise ValueError("reporter_cut_nm must be finite")
+        SphereContact(self.radius_nm, self.contact_step_nm, self.train_J)
+        if not isinstance(self.angle_order, int) or self.angle_order < 1:
+            raise ValueError("angle_order must be a positive integer")
         n = self.nsites
         if not isinstance(n, int) or n < 1:
             raise ValueError("site_count must be a positive integer")
@@ -135,24 +139,68 @@ class MemoryPlan:
         return self.workspace_bytes + self.retained_bytes + self.output_bytes + self.reserve_bytes
 
 
+def _serial_storage(case, problem, options, retain_histories):
+    cells = problem.grid.cells
+    n = case.nsites
+    angular_tile = min(4096, cells * (cells + 1)//2) * case.angle_order * 8
+    workspace = 12*8*cells*cells + 14*8*angular_tile + 4*8*n*cells + 32*cells*options.history
+    retained = (8*cells*cells + 32*n*cells + 56*cells) if retain_histories else 24*cells
+    return workspace, retained
+
+
+def _plan(cases, problems, groups, serial, batch_options, retain_histories, reserve, budget=None):
+    options = problems[0].options
+    serial_sizes = [_serial_storage(cases[i], problems[i], options, retain_histories) for i in serial]
+    serial_work = max((w for w, _ in serial_sizes), default=0)
+    keep = sum(v for _, v in serial_sizes)
+    output = sum(16*(9*len(c.midpoint_offsets_nm) + 4) for c in cases)
+    for key, indexes in groups.items():
+        keep += retained_bytes(key, len(indexes), retain_histories, options.history)
+        keep += 8*(options.max_updates+1)*len(indexes)
+        if retain_histories:
+            keep += 16*key[0]**2  # Shared Gaussian and contact transfer views.
+    fixed = keep + output + reserve
+    widths = {}
+    workspace = serial_work
+    for key, indexes in groups.items():
+        # The sweep reaches near-full throughput at this width while using
+        # less memory than one launch over the whole 1,600-case campaign.
+        well_sized = min(len(indexes), batch_options.tile_cases or 512, 65535)
+        if budget is not None:
+            base = workspace_bytes(key, 0)
+            increment = workspace_bytes(key, 1) - base
+            well_sized = min(well_sized, max(1, (budget-fixed-base)//increment))
+        workspace = max(workspace, workspace_bytes(key, well_sized))
+        widths[key] = well_sized
+    plan = MemoryPlan(workspace, keep, output, reserve)
+    if budget is not None and plan.estimated_bytes > budget:
+        raise MemoryError(f"Estimated array storage with reserve is {plan.estimated_bytes} bytes")
+    return plan, widths
+
+
+def _group_cases(cases, problems, batched):
+    groups = defaultdict(list)
+    serial = []
+    for i, (case, problem) in enumerate(zip(cases, problems, strict=True)):
+        key = batch_key(case, problem) if batched else None
+        if key is None:
+            serial.append(i)
+        else:
+            groups[key].append(i)
+    return groups, serial
+
+
 def plan_memory(cases: Sequence[SphereCase], *, options: SolverOptions | None = None,
-                retain_histories: bool = True, reserve_bytes: int = 0) -> MemoryPlan:
-    """Estimate array storage for serial case tiles, excluding library contexts."""
+                retain_histories: bool = True, reserve_bytes: int = 0,
+                batch_options: BatchOptions | None = None) -> MemoryPlan:
+    """Estimate array storage. Pass batch options for a CUDA tile estimate."""
     if not cases or not isinstance(reserve_bytes, int) or reserve_bytes < 0:
         raise ValueError("Supply at least one case and a nonnegative byte reserve")
     options = options or SolverOptions()
-    largest = retained = outputs = 0
-    for case in cases:
-        cells = case.to_problem(options).grid.cells
-        n = case.nsites
-        angular_tile = min(4096, cells * (cells + 1)//2) * case.angle_order * 8
-        # Multiple simultaneous quadrature and scatter arrays, dense field
-        # preconditioning, contours, output channels and Anderson history.
-        workspace = 12*8*cells*cells + 14*8*angular_tile + 4*8*n*cells + 32*cells*options.history
-        largest = max(largest, workspace)
-        retained += (8*cells*cells + 32*n*cells + 56*cells) if retain_histories else 24*cells
-        outputs += 8 * (9*len(case.midpoint_offsets_nm) + 4) * 2
-    return MemoryPlan(largest, retained, outputs, reserve_bytes)
+    batch_options = batch_options or BatchOptions(mode="serial")
+    problems = [case.to_problem(options) for case in cases]
+    groups, serial = _group_cases(cases, problems, batch_options.mode != "serial")
+    return _plan(cases, problems, groups, serial, batch_options, retain_histories, reserve_bytes)[0]
 
 
 @dataclass
@@ -161,6 +209,7 @@ class SolvedBatch:
     _payloads: tuple[dict, ...]
     event: Any = None
     memory_plan: MemoryPlan | None = None
+    batch_profile: BatchProfile | None = None
 
     def to_radial_v1(self) -> dict:
         batches = self.radial_buckets()
@@ -187,7 +236,8 @@ class SolvedBatch:
 def solve_many(cases: Sequence[Mapping[str, Any] | SphereCase], *, backend: str,
                precision: str, stream: Any = None, options: SolverOptions | None = None,
                warm_starts: Mapping[str, Solution] | None = None, retain_histories: bool = True,
-               memory_budget_bytes: int | None = None, reserve_bytes: int = 0) -> SolvedBatch:
+               memory_budget_bytes: int | None = None, reserve_bytes: int = 0,
+               batch_options: BatchOptions | None = None) -> SolvedBatch:
     """Solve the free-ended, complementary erfc sphere shorthand."""
     ns = get_backend(backend, precision, stream)
     xp = ns.xp
@@ -195,55 +245,88 @@ def solve_many(cases: Sequence[Mapping[str, Any] | SphereCase], *, backend: str,
     if not inputs or len({c.case_id for c in inputs}) != len(inputs):
         raise ValueError("Supply at least one case with unique case IDs")
     options = options or replace(SolverOptions(), mixing="krylov" if xp is np else "anderson")
-    plan = plan_memory(inputs, options=options, retain_histories=retain_histories, reserve_bytes=reserve_bytes)
-    if memory_budget_bytes is not None:
-        if not isinstance(memory_budget_bytes, int) or memory_budget_bytes <= 0:
-            raise ValueError("memory_budget_bytes must be a positive integer")
-        if plan.estimated_bytes > memory_budget_bytes:
-            raise MemoryError(f"Estimated array storage with reserve is {plan.estimated_bytes} bytes")
-    results = []
+    config = batch_options or BatchOptions()
+    if config.mode == "batched" and xp is np:
+        raise ValueError("Batched shell execution requires CuPy")
+    if options.mixing == "krylov" and xp is not np:
+        raise ValueError("Krylov pressure mixing is supported for NumPy imposed-density cases")
+    if not isinstance(reserve_bytes, int) or reserve_bytes < 0:
+        raise ValueError("reserve_bytes must be a nonnegative integer")
+    if memory_budget_bytes is not None and (not isinstance(memory_budget_bytes, int) or memory_budget_bytes <= 0):
+        raise ValueError("memory_budget_bytes must be a positive integer")
+    problems = [case.to_problem(options) for case in inputs]
+    batched_groups, serial = _group_cases(inputs, problems, xp is not np and config.mode != "serial")
+    if config.mode == "batched" and serial:
+        ids = ", ".join(inputs[i].case_id for i in serial)
+        raise ValueError(f"Cases outside the batched legacy shell stencil: {ids}")
+    budget = memory_budget_bytes
+    if batched_groups:
+        free = xp.cuda.runtime.memGetInfo()[0]
+        budget = min(budget, free) if budget is not None else free * 3 // 4
+    plan, widths = _plan(inputs, problems, batched_groups, serial, config, retain_histories, reserve_bytes, budget)
+    profiler = Profiler(ns, config.profile and bool(batched_groups))
+    results: list[CaseResult | None] = [None] * len(inputs)
+    warm = [None if not warm_starts else warm_starts.get(case.case_id) for case in inputs]
+    for case, problem, previous in zip(inputs, problems, warm, strict=True):
+        if previous is None:
+            continue
+        if (previous.problem.grid != problem.grid or previous.problem.imposed != problem.imposed
+                or previous.problem.chains != problem.chains):
+            raise ValueError(f"Incompatible warm state for {case.case_id}")
+        initial = previous.fields_kbt
+        if (not isinstance(initial, xp.ndarray) or initial.dtype != xp.float64
+                or initial.shape != (len(problem.species), problem.grid.cells)
+                or (xp is not np and initial.device.id != xp.cuda.runtime.getDevice())):
+            raise ValueError(f"Incompatible warm fields for {case.case_id}")
+        stationary = previous.stationary_log_weight
+        if stationary is not None and (not isinstance(stationary, xp.ndarray)
+                or (xp is not np and stationary.device.id != initial.device.id)):
+            raise ValueError(f"Incompatible stationary initialization for {case.case_id}")
     groups = defaultdict(list)
     with ns.context():
-        for case in inputs:
-            problem = case.to_problem(options)
+        for key, indexes in batched_groups.items():
+            solved = solve_shells(ns, key, [inputs[i] for i in indexes], [problems[i] for i in indexes],
+                                  [warm[i] for i in indexes], widths[key], config, retain_histories, profiler)
+            for i, row in zip(indexes, solved, strict=True):
+                results[i] = CaseResult(inputs[i], *row)
+        for i in serial:
+            case, problem, previous = inputs[i], problems[i], warm[i]
             contact = SphereContact(case.radius_nm, case.contact_step_nm, case.train_J)
-            initial = prior_stationary = None
-            if warm_starts and case.case_id in warm_starts:
-                previous = warm_starts[case.case_id]
-                if (previous.problem.grid != problem.grid or previous.problem.imposed != problem.imposed
-                        or previous.problem.chains != problem.chains):
-                    raise ValueError(f"Incompatible warm state for {case.case_id}")
-                initial = previous.fields_kbt
-                prior_stationary = previous.stationary_log_weight
-            state = _solve(problem, ns, contact, None, initial, case.angle_order, prior_stationary)
+            initial = None if previous is None else previous.fields_kbt
+            prior = None if previous is None else previous.stationary_log_weight
+            state = _solve(problem, ns, contact, None, initial, case.angle_order, prior)
             row = CaseResult(case, state)
-            results.append(row)
             if state.status == "converged":
                 offsets = xp.asarray(case.midpoint_offsets_nm)
                 row.r_nm = offsets + case.radius_nm
                 row.phi = case.profile(offsets, ns.special.erfc)
                 row.moments = _moments(state, ns, row.r_nm, case.midpoint_step_nm)
-                groups[(tuple(case.material_ids), len(offsets))].append(row)
             if not retain_histories:
                 row.solution = replace(state, chains=())
+            results[i] = row
             del state
+        for row in results:
+            if row.solution.status == "converged":
+                groups[(tuple(row.case.material_ids), len(row.r_nm))].append(row)
 
         payloads = []
         for (materials, _), rows in groups.items():
             def both(channel):
-                return xp.stack([xp.stack((value, xp.zeros_like(value))) for value in channel])
+                polymer = xp.stack(tuple(channel))
+                return xp.stack((polymer, xp.zeros_like(polymer)), axis=1)
 
             count = len(rows)
             core = xp.tile(xp.asarray((0., 1.)), (count, 1))
+            phi = xp.stack([r.phi for r in rows])
             payloads.append({
                 "schema": "radial-morph/1", "case_ids": tuple(r.case.case_id for r in rows),
                 "material_ids": materials, "density_mode": "volume_fraction",
                 "r_nm": xp.stack([r.r_nm for r in rows]), "core_phi": core,
                 "exterior_phi": xp.ascontiguousarray(core[:, ::-1]),
-                "phi": xp.stack([xp.stack((r.phi, 1-r.phi)) for r in rows]),
+                "phi": xp.stack((phi, 1-phi), axis=1),
                 "M": both(r.moments.M[0] for r in rows),
                 "Grr": both(r.moments.Grr[0] for r in rows),
                 "Qrr": both(r.moments.Qrr[0] for r in rows),
             })
         event = None if xp is np else ns.stream.record()
-    return SolvedBatch(tuple(results), tuple(payloads), event, plan)
+    return SolvedBatch(tuple(results), tuple(payloads), event, plan, profiler.finish())

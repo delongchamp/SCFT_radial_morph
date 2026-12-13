@@ -122,3 +122,43 @@ def make_transfer(grid: RadialGrid, sigma_nm: float, backend: Backend,
                 neutral[first:ends] *= multiplier / xp.where(denominator > 0, denominator, 1)
     neutral[xp.diag_indices(grid.cells)] += diagonal
     return Transfer(neutral, volume, r, sigma_nm, diagonal, attenuation, grid, bond, prepared, angle_order)
+
+
+@dataclass
+class FactoredShellTransfer:
+    """Lazy per-case view for a retained history from a shared shell operator."""
+
+    gaussian: Any
+    contact_gaussian: Any
+    volumes_nm3: Any
+    radii_nm: Any
+    sigma_nm: float
+    boundary_return: Any
+    grid: RadialGrid
+    bond: Bond
+    prepared: Any
+    strength: float
+    angle_order: int
+    scale = 1.0
+
+    @property
+    def matrix(self):
+        """Materialize a dense view for diagnostics that inspect link weights."""
+        r = self.radii_nm
+        c = self.prepared
+        value = self.gaussian * (r[None, :] / r[:, None])
+        value *= 1 + self.strength * c[:, None] * c[None, :]
+        value.ravel()[::len(r)+1] += self.boundary_return
+        return value
+
+    def forward(self, values):
+        scaled = values * self.radii_nm
+        out = scaled @ self.gaussian
+        c = self.contact_gaussian.shape[0]
+        if c and self.strength:
+            score = self.prepared[:c]
+            out[..., :c] += ((scaled[..., :c]*score) @ self.contact_gaussian) * score * self.strength
+        return out / self.radii_nm + values * self.boundary_return
+
+    def reverse(self, values):
+        return self.forward(values)
