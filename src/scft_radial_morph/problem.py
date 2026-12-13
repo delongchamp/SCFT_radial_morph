@@ -196,11 +196,21 @@ class Problem:
         values = dict(data)
         values["grid"] = RadialGrid(**data["grid"])
         values["species"] = tuple(Species(**species) for species in data["species"])
-        values["chains"] = tuple(
-            Chain(**{**chain, "blocks": tuple(Block(**block) for block in chain["blocks"])})
-            for chain in data["chains"]
-        )
-        for key, type_ in (("imposed", ImposedDensity), ("interaction", Interaction), ("options", SolverOptions)):
-            if data.get(key) is not None:
-                values[key] = type_(**data[key])
+        chains = []
+        for raw in data["chains"]:
+            chain = {**raw, "blocks": tuple(Block(**block) for block in raw["blocks"])}
+            for key in ("link_rms_nm", "left_end", "right_end"):
+                if isinstance(chain.get(key), list):
+                    chain[key] = tuple(chain[key])
+            chains.append(Chain(**chain))
+        values["chains"] = tuple(chains)
+        if data.get("imposed") is not None:
+            values["imposed"] = ImposedDensity(**{**data["imposed"], "target": tuple(data["imposed"]["target"])})
+        if data.get("interaction") is not None:
+            chi = tuple(tuple(row) for row in data["interaction"]["chi"])
+            values["interaction"] = Interaction(**{**data["interaction"], "chi": chi})
+        if data.get("site_energy_kbt") is not None:
+            values["site_energy_kbt"] = tuple(tuple(row) for row in data["site_energy_kbt"])
+        if data.get("options") is not None:
+            values["options"] = SolverOptions(**data["options"])
         return cls(**values)

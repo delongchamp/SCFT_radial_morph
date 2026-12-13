@@ -1,5 +1,52 @@
 # SCFT radial morphology
 
-Spherical Gaussian-chain self-consistent field theory. Physical distances are in nm, single-site and pair energies are in units of kBT, and chain length counts sites including both ends. A Gaussian link specified by its RMS length has component standard deviation equal to the RMS length divided by √3.
+Spherical Gaussian-chain self-consistent field theory with prescribed-density and finite-compressibility solvers, contour diagnostics, and the `radial-morph/1` array exchange. The CPU implementation uses NumPy and SciPy. The CUDA implementation uses CuPy and keeps the fields, contour histories and midpoint deposition on one device.
 
-Install with `uv sync`. For CUDA 12 use `uv sync --extra cuda12` in a GPU environment. NumPy is the CPU backend.
+## Install and run
+
+```sh
+uv sync --locked
+uv run pytest
+uv run python examples/sphere.py
+uv run python examples/mean_field.py
+uv run python examples/contour_memory.py
+```
+
+For Linux with a CUDA 13 toolkit use `uv sync --locked --extra cuda13`. The CUDA 12 extra includes toolkit runtime libraries and is an alternative install. Set `SCFT_TEST_CUDA=1` to opt into the device test. The checked CUDA configuration uses FP64 on Turing and Ampere. A CUDA stream must belong to the current device.
+
+## Prescribed-density sphere
+
+```python
+from scft_radial_morph import solve_many
+
+cases = [{
+    "case_id": "sphere", "radius_nm": 16., "erfc_width_nm": .6,
+    "link_count": 14, "link_rms_nm": 1.4, "train_J": 1.,
+    "dr_nm": .1, "midpoint_step_nm": .1, "first_midpoint_nm": -2.95,
+    "last_midpoint_nm": 5.95, "exterior_extent_nm": 16.,
+}]
+owner = solve_many(cases, backend="numpy", precision="float64")
+morphology = owner.to_radial_v1()
+```
+
+Distances are in nm. There are `N-1` links for `N` sites and the component standard deviation is the link RMS length divided by √3. Molecular-weight conversion uses the rounded ratio of number-average molecular weight to Kuhn mass and counts the result as links. With `d = r - R50`, the prescribed polymer fraction is `erfc(-d/width)/2`. The second material is the complementary sphere phase. The pressure support cutoff is `1e-10`. The reported grid runs from the first through last supplied midpoint offsets, translated to absolute radii. Defaults are `PS` and `SiO2`, and both labels are configurable.
+
+The exchange preserves the case and material axes even for a singleton, uses float64 contiguous arrays, and keeps site fraction separate from link moments. `M` and `Grr` are deposited with one shell-volume measure, then `Qrr = Grr/M` on `M > 1e-12`. The accompanying core and exterior are isotropic and filled by the sphere and polymer respectively. Use `owner.radial_buckets()` for unequal numbers of knots or material labels. Names and case IDs are opaque. If any case fails pressure convergence, the exchange raises `SolveFailure` with the failing case IDs. Use `owner.cases` to inspect the residuals and best available fields.
+
+With `backend="cupy"`, use the current CUDA stream or pass `stream=`. Call `owner.wait_on(consumer)` before using the returned arrays from a different stream on that device. The consumer keeps a reference to the payload for its work. Host checks read scalar convergence summaries every `SolverOptions.check_every` updates and at finalization. Use `retain_histories=False` for compact sweeps, `plan_memory` for the array estimate, and `memory_budget_bytes` with `reserve_bytes` to budget workspace alongside a consumer. The estimate covers arrays and excludes the CUDA context, vendor workspace, and pool fragmentation. Spherical cases are processed in serial device tiles and combined in input order within each output bucket.
+
+## Physical problems and extensions
+
+`Problem` combines a radial grid, species and reference volumes, arbitrary block and link schedules, free or weighted ends, and either imposed density or local interactions. `Problem.to_dict()` and `Problem.from_dict()` round-trip the model parameters. Users supply plugins again when replaying a saved field. `save_restart` and `load_restart` explicitly serialize and verify CPU fields. Restart and continuation use the same mesh and pressure convention.
+
+All site and bond energies are in kBT. A positive site energy enters the Boltzmann weight as `exp(-energy)`. The contact plugin has factor `1 + expm1(J)*c_i*c_j`, with a rotational average over the weighted 26-neighbor score. Positive `J` favors two nearby sites. The reporting cutoff only classifies excursions. `AxialBond` applies an angular term in both propagation and midpoint projection. `SiteField` provides a one-site potential, `DensityField` provides a local density-dependent energy, and `Bond` provides pair and angular factors using the same physics for the cut link as for propagation. The low-level contour walker supports additional state axes with a volume-weighted adjoint. The one-gap example shows the forward and reverse operations and verifies the partition by enumeration.
+
+For interacting fluids, each chain is canonical with a specified molecule count or grand canonical with a specified activity. A chain's canonical site marginals integrate to its site counts after volume normalization. In units of kBT the local excess free energy is the radial integral of `(phi.T chi phi + kappa (sum(phi)-1)^2)/(2 v_ref)`, plus external site energies. A segment of volume `v_a` feels `(v_a/v_ref) * ((chi phi)_a + kappa (sum(phi)-1))`. Finite compressibility allows the summed relative density to vary. A mixed link contributes half of its mass and signed moment to each endpoint species. The synthetic AB shell uses an explicit thermodynamic template and two initial fields. Reported shell profiles are converged stationary solutions for that template.
+
+## Discretization and diagnostics
+
+- Radial nodes are cell centers with weight `4*pi*r**2*dr`. The general Gaussian kernel includes the spherical image term and an analytic origin limit. Boundaries are open, closed with local diagonal return, or bulk with an outer diagonal return. The legacy shell stencil omits the image term in its large-radius regime and uses the archived outer closure. Choose a general boundary for small radii or regular-center models.
+- Transfers use a finite radial cutoff of 7.6 component standard deviations by default. General angular quadrature includes the finite endpoint domain and truncates the exponentially small tail at angular coordinate 48. The legacy stencil uses its fixed angular interval. In the general boundary stencils the unresolved local diagonal return contributes isotropic moment mass.
+- The imposed-density pressure gauge is fixed through unit chain activity divided by the number of sites. The returned fields omit external site energies. CPU Krylov and damped or Anderson iterations are available as documented in `SolverOptions`. The last accepted fields are evaluated again before exchange.
+- `contact_populations` decomposes a converged reciprocal free-ended homopolymer with a single repeated transfer. The classification and run counts reuse the existing field. The class moments sum at the numerator and denominator level. The Cartesian sampler reconstructs the tensor in one frame before block averaging.
+- FP64 is the supported exchange precision. The mean-field solver supports finite compressibility and the separate single-species imposed-density mode. For a relative-density optical model, specify the density-to-susceptibility law in the consumer. Absolute radii and material assignments are kept in the exchange.

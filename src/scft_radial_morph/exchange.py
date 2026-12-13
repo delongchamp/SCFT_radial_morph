@@ -123,11 +123,44 @@ class SolveFailure(RuntimeError):
         super().__init__(f"Pressure solve failed for {self.failures}")
 
 
+@dataclass(frozen=True)
+class MemoryPlan:
+    workspace_bytes: int
+    retained_bytes: int
+    output_bytes: int
+    reserve_bytes: int
+
+    @property
+    def estimated_bytes(self) -> int:
+        return self.workspace_bytes + self.retained_bytes + self.output_bytes + self.reserve_bytes
+
+
+def plan_memory(cases: Sequence[SphereCase], *, options: SolverOptions | None = None,
+                retain_histories: bool = True, reserve_bytes: int = 0) -> MemoryPlan:
+    """Estimate array storage for serial case tiles, excluding library contexts."""
+    if not cases or not isinstance(reserve_bytes, int) or reserve_bytes < 0:
+        raise ValueError("Supply at least one case and a nonnegative byte reserve")
+    options = options or SolverOptions()
+    largest = retained = outputs = 0
+    for case in cases:
+        cells = case.to_problem(options).grid.cells
+        n = case.nsites
+        angular_tile = min(4096, cells * (cells + 1)//2) * case.angle_order * 8
+        # Multiple simultaneous quadrature and scatter arrays, dense field
+        # preconditioning, contours, output channels and Anderson history.
+        workspace = 12*8*cells*cells + 14*8*angular_tile + 4*8*n*cells + 32*cells*options.history
+        largest = max(largest, workspace)
+        retained += (8*cells*cells + 32*n*cells + 56*cells) if retain_histories else 24*cells
+        outputs += 8 * (9*len(case.midpoint_offsets_nm) + 4) * 2
+    return MemoryPlan(largest, retained, outputs, reserve_bytes)
+
+
 @dataclass
 class SolvedBatch:
     cases: tuple[CaseResult, ...]
     _payloads: tuple[dict, ...]
     event: Any = None
+    memory_plan: MemoryPlan | None = None
 
     def to_radial_v1(self) -> dict:
         batches = self.radial_buckets()
@@ -153,7 +186,8 @@ class SolvedBatch:
 
 def solve_many(cases: Sequence[Mapping[str, Any] | SphereCase], *, backend: str,
                precision: str, stream: Any = None, options: SolverOptions | None = None,
-               warm_starts: Mapping[str, Solution] | None = None) -> SolvedBatch:
+               warm_starts: Mapping[str, Solution] | None = None, retain_histories: bool = True,
+               memory_budget_bytes: int | None = None, reserve_bytes: int = 0) -> SolvedBatch:
     """Solve the free-ended, complementary erfc sphere shorthand."""
     ns = get_backend(backend, precision, stream)
     xp = ns.xp
@@ -161,20 +195,27 @@ def solve_many(cases: Sequence[Mapping[str, Any] | SphereCase], *, backend: str,
     if not inputs or len({c.case_id for c in inputs}) != len(inputs):
         raise ValueError("Supply at least one case with unique case IDs")
     options = options or replace(SolverOptions(), mixing="krylov" if xp is np else "anderson")
+    plan = plan_memory(inputs, options=options, retain_histories=retain_histories, reserve_bytes=reserve_bytes)
+    if memory_budget_bytes is not None:
+        if not isinstance(memory_budget_bytes, int) or memory_budget_bytes <= 0:
+            raise ValueError("memory_budget_bytes must be a positive integer")
+        if plan.estimated_bytes > memory_budget_bytes:
+            raise MemoryError(f"Estimated array storage with reserve is {plan.estimated_bytes} bytes")
     results = []
     groups = defaultdict(list)
     with ns.context():
         for case in inputs:
             problem = case.to_problem(options)
             contact = SphereContact(case.radius_nm, case.contact_step_nm, case.train_J)
-            initial = None
+            initial = prior_stationary = None
             if warm_starts and case.case_id in warm_starts:
                 previous = warm_starts[case.case_id]
                 if (previous.problem.grid != problem.grid or previous.problem.imposed != problem.imposed
                         or previous.problem.chains != problem.chains):
                     raise ValueError(f"Incompatible warm state for {case.case_id}")
                 initial = previous.fields_kbt
-            state = _solve(problem, ns, contact, None, initial, case.angle_order)
+                prior_stationary = previous.stationary_log_weight
+            state = _solve(problem, ns, contact, None, initial, case.angle_order, prior_stationary)
             row = CaseResult(case, state)
             results.append(row)
             if state.status == "converged":
@@ -183,6 +224,9 @@ def solve_many(cases: Sequence[Mapping[str, Any] | SphereCase], *, backend: str,
                 row.phi = case.profile(offsets, ns.special.erfc)
                 row.moments = _moments(state, ns, row.r_nm, case.midpoint_step_nm)
                 groups[(tuple(case.material_ids), len(offsets))].append(row)
+            if not retain_histories:
+                row.solution = replace(state, chains=())
+            del state
 
         payloads = []
         for (materials, _), rows in groups.items():
@@ -202,4 +246,4 @@ def solve_many(cases: Sequence[Mapping[str, Any] | SphereCase], *, backend: str,
                 "Qrr": both(r.moments.Qrr[0] for r in rows),
             })
         event = None if xp is np else ns.stream.record()
-    return SolvedBatch(tuple(results), tuple(payloads), event)
+    return SolvedBatch(tuple(results), tuple(payloads), event, plan)

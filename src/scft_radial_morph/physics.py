@@ -1,6 +1,6 @@
 """Site and link interactions for the Gaussian-chain model."""
 from dataclasses import dataclass
-from math import expm1, isfinite, sqrt
+from math import exp, expm1, isfinite, sqrt
 from typing import Any, Protocol
 
 
@@ -8,6 +8,12 @@ class SiteField(Protocol):
     """Return site energies on the supplied namespace as [species, radius]."""
 
     def energy(self, r_nm: Any, species: tuple[str, ...], xp: Any) -> Any: ...
+
+
+class DensityField(Protocol):
+    """Return additional one-site energies from local densities [species, radius]."""
+
+    def energy(self, phi: Any, r_nm: Any, species: tuple[str, ...], xp: Any) -> Any: ...
 
 
 class Bond(Protocol):
@@ -57,7 +63,10 @@ class SphereContact:
     def pair(self, prepared: Any, target: Any, source: Any) -> Any:
         if self.strength == 0:
             return 1.0
-        return 1.0 + expm1(self.strength) * prepared[target] * prepared[source]
+        contact = prepared[target] * prepared[source]
+        if self.strength < 0:
+            return (1 - contact) + exp(self.strength) * contact
+        return 1.0 + expm1(self.strength) * contact
 
 
 @dataclass(frozen=True)

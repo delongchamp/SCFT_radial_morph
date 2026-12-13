@@ -1,8 +1,11 @@
 """Forward and adjoint contour histograms with local rescaling."""
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
-from .transfer import Transfer
+
+class ContourTransfer(Protocol):
+    def forward(self, values: Any) -> Any: ...
+    def reverse(self, values: Any) -> Any: ...
 
 
 @dataclass
@@ -15,8 +18,8 @@ class History:
     site_profiles: Any
 
 
-def propagate(xp, weights, transfers: tuple[Transfer, ...], volume, ends,
-              scale: bool = True, reciprocal: bool = False) -> History:
+def propagate(xp, weights, transfers: tuple[ContourTransfer, ...], volume, ends,
+              scale: bool = True, reciprocal: bool = False, compute_sites: bool = True) -> History:
     """Carry arbitrary leading state axes. The final axis is radial."""
     nsites = len(weights)
     left, right = ends
@@ -48,8 +51,10 @@ def propagate(xp, weights, transfers: tuple[Transfer, ...], volume, ends,
         b, bl = b[::-1], bl[::-1]
     partition = xp.sum(f[-1] * right * volume)
     log_z = xp.log(partition) + fl[-1]
-    broadcast = (nsites,) + (1,) * (weights.ndim - 1)
-    reweight = xp.exp((fl + bl - log_z).reshape(broadcast))
-    support = weights > 0
-    sites = xp.where(support, f * b * reweight / xp.where(support, weights, 1), 0)
+    sites = None
+    if compute_sites:
+        broadcast = (nsites,) + (1,) * (weights.ndim - 1)
+        reweight = xp.exp((fl + bl - log_z).reshape(broadcast))
+        support = weights > 0
+        sites = xp.where(support, f * b * reweight / xp.where(support, weights, 1), 0)
     return History(f, b, fl, bl, log_z, sites)

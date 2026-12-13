@@ -126,6 +126,8 @@ def _moments(solution, ns, centers, step):
 def midpoint_moments(solution: Solution, centers_nm: np.ndarray, *,
                      backend: str = "numpy", stream: Any = None) -> Moments:
     """Evaluate a uniform array of absolute midpoint knots on the state device."""
+    if solution.status != "converged" or not solution.chains:
+        raise ValueError("Midpoint evaluation requires converged retained chain histories")
     centers = np.asarray(centers_nm)
     if (centers.ndim != 1 or len(centers) < 2 or not np.isfinite(centers).all()
             or centers[0] < 0):

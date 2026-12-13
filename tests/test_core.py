@@ -209,8 +209,46 @@ def test_cuda_stream_batch_order_and_lifetime():
     owner = solve_many([b, a], backend="cupy", precision="float64", stream=producer)
     owner.wait_on(consumer)
     gpu = owner.to_radial_v1()
+    warm = owner.cases[0].solution
     del owner
+    mixed = solve_many([a, b], backend="cupy", precision="float64", stream=producer,
+                       options=SolverOptions(max_updates=0), warm_starts={b.case_id: warm})
+    with pytest.raises(SolveFailure) as fail:
+        mixed.to_radial_v1()
+    assert tuple(fail.value.failures) == (a.case_id,)
+    again = solve_many([b], backend="cupy", precision="float64", stream=producer)
+    again.wait_on(consumer)
     cpu = solve_many([a, b], backend="numpy", precision="float64").to_radial_v1()
     with consumer:
         for name in ("r_nm", "phi", "M", "Grr", "Qrr"):
             np.testing.assert_allclose(gpu[name].get(), cpu[name][::-1], atol=5e-8, rtol=2e-7)
+        np.testing.assert_allclose(again.to_radial_v1()["Qrr"].get(), cpu["Qrr"][1:], atol=5e-8, rtol=2e-7)
+
+
+def test_multiblock_json_round_trip():
+    grid = RadialGrid(.2, 5)
+    end = tuple(np.linspace(.1, .5, grid.cells))
+    chain = Chain((Block("A", 1), Block("B", 2)), (.3, .6), count=1.5, left_end=end)
+    problem = Problem(grid, (Species("A", .4), Species("B", 1.3)), (chain,),
+                      interaction=Interaction(((0., .5), (.5, 0.)), .8),
+                      site_energy_kbt=(end, end))
+    assert Problem.from_dict(json.loads(json.dumps(problem.to_dict()))) == problem
+    np.testing.assert_allclose(chain.sigma_nm, np.array((.3, .6)) / np.sqrt(3))
+
+
+def test_large_continuation_step_and_memory_budget():
+    a = sphere(train_J=0)
+    b = replace(a, train_J=12)
+    opts = dict(backend="numpy", precision="float64")
+    neutral = solve_many([a], **opts)
+    cold = solve_many([b], **opts)
+    from scft_radial_morph import plan_memory
+
+    w = plan_memory([b], retain_histories=False, reserve_bytes=1024)
+    with pytest.raises(MemoryError, match="Estimated array storage"):
+        solve_many([b], retain_histories=False, memory_budget_bytes=w.estimated_bytes-1,
+                   reserve_bytes=1024, **opts)
+    warm = solve_many([b], warm_starts={a.case_id: neutral.cases[0].solution}, **opts,
+                      retain_histories=False, memory_budget_bytes=w.estimated_bytes, reserve_bytes=1024)
+    assert not warm.cases[0].solution.chains
+    np.testing.assert_allclose(warm.to_radial_v1()["Qrr"], cold.to_radial_v1()["Qrr"], atol=2e-9)

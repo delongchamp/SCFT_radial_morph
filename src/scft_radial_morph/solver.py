@@ -1,5 +1,6 @@
 """Inverse pressure and finite-compressibility mean-field iteration."""
 from dataclasses import dataclass
+from math import log as host_log
 from typing import Any
 
 import numpy as np
@@ -8,7 +9,7 @@ from scipy.sparse.linalg import LinearOperator
 
 from .backend import Backend, get_backend
 from .contour import History, propagate
-from .physics import Bond, SiteField
+from .physics import Bond, DensityField, SiteField
 from .problem import Problem, SolverOptions
 from .transfer import Transfer, make_transfer
 
@@ -35,6 +36,7 @@ class Solution:
     weighted_rms: float
     residual_history: tuple[tuple[int, float], ...]
     host_checks: int
+    stationary_log_weight: Any = None
 
 
 def _mix(xp, initial, residual, precondition, options, monitor):
@@ -78,14 +80,19 @@ def _mix(xp, initial, residual, precondition, options, monitor):
 
 def solve_problem(problem: Problem, *, backend: str = "numpy", precision: str = "float64",
                   stream: Any = None, bond: Bond | None = None, site_field: SiteField | None = None,
-                  initial_fields_kbt: Any = None, angle_order: int = 8) -> Solution:
+                  density_field: DensityField | None = None, initial_fields_kbt: Any = None,
+                  angle_order: int = 8) -> Solution:
     """Solve one physical problem. A returned status gates downstream export."""
     ns = get_backend(backend, precision, stream)
+    if density_field is not None and problem.imposed is not None:
+        raise ValueError("A density-dependent field requires an interacting fluid")
     with ns.context():
-        return _solve(problem, ns, bond, site_field, initial_fields_kbt, angle_order)
+        return _solve(problem, ns, bond, site_field, initial_fields_kbt, angle_order,
+                      density_field=density_field)
 
 
-def _solve(problem: Problem, ns: Backend, bond, site_field, initial, angle_order=8):
+def _solve(problem: Problem, ns: Backend, bond, site_field, initial, angle_order=8,
+           prior_stationary=None, density_field=None):
     xp = ns.xp
     options = problem.options
     if options.mixing == "krylov" and (xp is not np or problem.imposed is None):
@@ -156,18 +163,28 @@ def _solve(problem: Problem, ns: Backend, bond, site_field, initial, angle_order
             states.append(ChainState(weight, ops, ends, history, indices, number))
         return phi, tuple(states)
 
+    stationary = None
     if active is not None:
         def fields(logw):
             f = external.copy()
             f[0, active_indices] = -logw
             return f
 
-        def residual(logw):
-            density, _ = evaluate(fields(logw))
-            return xp.log(density[0, active_indices] / target[active_indices])
-
-        op = schedules[0][3]
+        _, _, _, op, ends, reciprocal = schedules[0]
         t = target[active_indices]
+        log_target = xp.log(t)
+
+        def residual(logw):
+            weight = xp.zeros(grid.cells)
+            bounded = xp.clip(logw, -240, 240)
+            weight[active_indices] = xp.exp(bounded)
+            weights = xp.broadcast_to(weight, (nt, grid.cells))
+            h = propagate(xp, weights, op, volume, ends, reciprocal=reciprocal, compute_sites=False)
+            f, b = h.forward[:, active_indices], h.backward[:, active_indices]
+            both = (f > 0) & (b > 0)
+            product_log = xp.log(xp.where(f > 0, f, 1)) + xp.log(xp.where(b > 0, b, 1))
+            cuts = xp.where(both, product_log + (h.forward_log + h.backward_log)[:, None], -xp.inf)
+            return ns.special.logsumexp(cuts, axis=0) - bounded - host_log(nt) - log_target
         if op and all(x is op[0] for x in op) and schedules[0][-1]:
             kernel = op[0].matrix[active_indices[:, None], active_indices[None, :]]
             v = xp.sqrt(t)
@@ -181,8 +198,15 @@ def _solve(problem: Problem, ns: Backend, bond, site_field, initial, angle_order
         else:
             initial_logw = xp.log(t) / nt
             precondition = lambda x: x / nt
+        stationary = initial_logw
         if initial is not None:
-            initial_logw = -(initial + external)[0, active_indices]
+            proposed = -(initial + external)[0, active_indices]
+            candidates = [initial_logw, proposed]
+            if prior_stationary is not None and prior_stationary.shape == stationary.shape:
+                candidates.append(proposed + stationary - prior_stationary)
+            errors = xp.stack([xp.max(xp.abs(residual(weight))) for weight in candidates])
+            choice = xp.argmin(xp.where(xp.isfinite(errors), errors, xp.inf))
+            initial_logw = xp.stack(candidates)[choice]
         if options.mixing == "krylov" and options.max_updates:
             log: list[tuple[int, float]] = []
             best = initial_logw.copy()
@@ -225,6 +249,11 @@ def _solve(problem: Problem, ns: Backend, bond, site_field, initial, angle_order
         def residual(fields):
             phi, _ = evaluate(fields + external)
             mean = gradient_units * (chi @ phi + interaction.compressibility_penalty * (phi.sum(0) - 1))
+            if density_field is not None:
+                added = density_field.energy(phi, radii, names, xp)
+                if added.shape != shape:
+                    raise ValueError("Plugin density energy must have shape [species, radius]")
+                mean += added
             return fields - mean
 
         if initial is None:
@@ -243,4 +272,4 @@ def _solve(problem: Problem, ns: Backend, bond, site_field, initial, angle_order
     if not np.isfinite(metrics).all():
         status = "nonfinite"
     return Solution(problem, saved_fields, phi, state, status, norm, absolute, rms, records,
-                    len(records) + 1 if xp is not np else 0)
+                    len(records) + 1 if xp is not np else 0, stationary)
