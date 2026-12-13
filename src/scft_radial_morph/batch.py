@@ -9,6 +9,7 @@ import numpy as np
 
 from .batch_cuda import shell_kernels
 from .contour import History
+from .midpoint import MidpointProjection
 from .observables import Moments
 from .physics import SphereContact, sphere_contact_score
 from .solver import ChainState, Solution
@@ -27,12 +28,15 @@ class BatchOptions:
     tile_cases: int | None = None
     lane_policy: str = "auto"
     profile: bool = False
+    midpoint: str = "auto"
 
     def __post_init__(self):
         if self.mode not in ("auto", "serial", "batched"):
             raise ValueError("Batch mode must be auto, serial or batched")
         if self.lane_policy not in ("auto", "mask", "compact", "regroup"):
             raise ValueError("Lane policy must be auto, mask, compact or regroup")
+        if self.midpoint not in ("auto", "reference"):
+            raise ValueError("Midpoint mode must be auto or reference")
         if self.tile_cases is not None and (not isinstance(self.tile_cases, int) or self.tile_cases < 1):
             raise ValueError("tile_cases must be a positive integer")
 
@@ -133,9 +137,10 @@ class ShellBatch:
     log_target: object
     centers: object
     phi: object
+    midpoint: MidpointProjection
 
     @classmethod
-    def prepare(cls, ns, key, cases, problems):
+    def prepare(cls, ns, key, cases, problems, midpoint_plan, midpoint_mode):
         xp = ns.xp
         nr, dr, cutoff, sigma, _, knots, step, angle_order = key
         r_host = np.stack([p.grid.r_nm for p in problems])
@@ -166,20 +171,7 @@ class ShellBatch:
         widths = xp.asarray([c.erfc_width_nm for c in cases])
         phi = 0.5 * ns.special.erfc(-xp.asarray(offsets) / widths[:, None])
 
-        # Share the endpoint index stencil. Prune pairs outside every lane's
-        # export window using the full angular bound, including interpolation
-        # from a neighboring discarded bin.
-        row, col = np.triu_indices(nr)
-        keep = (col-row) * (dr / sigma) < cutoff
-        row, col = row[keep], col[keep]
-        keep = np.zeros_like(row, dtype=bool)
-        unique = {(p.grid.inner_nm, c.radius_nm + c.first_midpoint_nm)
-                  for c, p in zip(cases, problems)}
-        for inner, first in unique:
-            mean = inner + (row + col + 1) * (dr/2)
-            low = np.sqrt(np.maximum(mean**2 - 24*sigma**2, 0))
-            keep |= (mean > first-step-1e-10) & (low < first+knots*step+1e-10)
-        i, j = (xp.asarray(k[keep], dtype=xp.int32) for k in (row, col))
+        i, j = map(xp.asarray, midpoint_plan.pairs)
         indices = i, j, xp.ascontiguousarray(gaussian[i, j] * (4*pi*dr))
         a, b, node, weight = angular_rule(angle_order)
         width = (b-a)[:, None]
@@ -188,7 +180,7 @@ class ShellBatch:
         angular = xp.asarray(x.ravel()), xp.asarray((weights/weights.sum()).ravel())
         return cls(ns, key, gaussian, contact_gaussian, indices, angular, radii, xp.log(radii),
                    4*pi*radii**2*dr, diagonal, score, reward, strength, target,
-                   xp.log(target), centers, phi)
+                   xp.log(target), centers, phi, MidpointProjection(midpoint_plan, midpoint_mode))
 
     def take(self, index):
         xp = self.ns.xp
@@ -196,39 +188,6 @@ class ShellBatch:
             self.score[index, :self.contact_gaussian.shape[0]]), self.reward[index],
             self.radii[index], self.log_radius[index], self.log_target[index],
             self.target[index])
-
-    def project(self, index, forward, scales, log_z):
-        xp = self.ns.xp
-        nr, _, _, sigma, sites, knots, step, _ = self.key
-        width = forward.shape[1]
-        paired_log = scales[:-1] + scales[-2::-1]
-        log_offset = xp.max(paired_log, axis=0)
-        coefficient = xp.exp(paired_log - log_offset)
-        left = xp.ascontiguousarray((forward[:-1] * coefficient[..., None]).transpose(1, 2, 0))
-        right = xp.ascontiguousarray(forward[-2::-1].transpose(1, 2, 0))
-        output = xp.zeros((width, 2, knots), dtype=xp.float64)
-        i, j, gaussian = self.indices
-        x, w = self.angular
-        centers = self.centers[index]
-        if i.size:
-            kernel = shell_kernels(xp)[2]
-            kernel(((i.size+3)//4, width), (128,), (
-                i, j, gaussian, left, right, self.radii[index], self.score[index],
-                self.strength[index], xp.ascontiguousarray(centers[:, 0]), x, w, output,
-                np.int32(i.size), np.int32(nr), np.int32(knots), np.int32(sites-1),
-                np.int32(len(x)), np.float64(sigma**2), np.float64(step),
-            ))
-        output *= xp.exp(log_offset - log(sites-1))[:, None, None]
-        shell = 4*pi*centers**2*step
-        mass = output[:, 0]
-        support = (centers > 0) & (mass > 1e-12*shell)
-        normalizer = xp.where(centers > 0, shell, 1)
-        den = xp.where(centers > 0, mass/normalizer, 0)
-        num = xp.where(centers > 0, output[:, 1]/normalizer, 0)
-        qrr = xp.where(support, output[:, 1]/xp.where(support, mass, 1), 0)
-        kept = xp.sum(xp.where(centers > 0, mass, 0), axis=1)
-        return Moments(den, num, qrr, support, xp.exp(log_z)-kept, kept)
-
 
 @dataclass
 class ShellLanes:
@@ -437,12 +396,12 @@ def _pressure(state, initial_tiles, capacity, policy, profiler):
                         idx = select+idx.start if isinstance(idx, slice) else idx[select]
 
 
-def solve_shells(ns, key, cases, problems, warm, capacity, options, retain_histories, profiler):
+def solve_shells(ns, key, cases, problems, warm, capacity, options, retain_histories, profiler, midpoint):
     """Yield original lane order with per-case state and device arrays."""
     xp = ns.xp
     config = problems[0].options
     with profiler.section("pressure_setup"):
-        batch = ShellBatch.prepare(ns, key, cases, problems)
+        batch = ShellBatch.prepare(ns, key, cases, problems, midpoint, options.midpoint)
         pressure = PressureState(batch, config)
         tiles = _tiles(len(cases), capacity)
     for idx in tiles:
@@ -474,10 +433,11 @@ def solve_shells(ns, key, cases, problems, warm, capacity, options, retain_histo
             successful = np.flatnonzero(ok)
             with profiler.section("midpoint", len(successful)):
                 if len(successful) == len(stopped):
-                    moment = batch.project(idx, forward, logs, log_z)
+                    moment = batch.midpoint.project(batch, idx, forward, logs, log_z, profiler)
                 else:
                     select = xp.asarray(successful)
-                    moment = batch.project(idx.start+select, forward[:, select], logs[:, select], log_z[select])
+                    moment = batch.midpoint.project(batch, idx.start+successful, forward[:, select],
+                                                    logs[:, select], log_z[select], profiler)
         if retain_histories:
             f = forward / radii[None]
             weight = xp.exp(xp.clip(stopped, -240, 240))

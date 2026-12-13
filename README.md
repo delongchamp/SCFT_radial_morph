@@ -39,6 +39,8 @@ With `backend="cupy"`, compatible `legacy_shell` sphere cases run simultaneously
 
 The default scheduler groups equal pressure and midpoint dimensions and reduces the tile width to fit available memory, up to 512 cases per tile. The serial solver handles general boundaries, negative `train_J`, single-site chains, and legacy truncation edges that coincide with a mesh step. Use `BatchOptions(mode="serial")` to run the reference explicitly, or `mode="batched"` to require the batched stencil for every case. A warm start must use the same pressure mesh, chain, and density target. To continue in J, pass the previous `Solution` for each diameter under its next case ID in `warm_starts`.
 
+For repeated geometries in a compatible group, CUDA builds one sparse angular map and reuses it across that group's tiles. The map shares CSR indices between midpoint mass and the signed moment. Cases with isolated geometry use warp-local merging, and a group whose map exceeds the memory allowance uses the same warp path. The memory planner includes the map and its workspace when selected. Maps are scoped to the solve and capped at 768 MiB. Use `BatchOptions(midpoint="reference")` to run the original midpoint kernel with the same batched pressure solver.
+
 Pass `stream=` or use the current CUDA stream. Call `owner.wait_on(consumer)` before using the returned arrays from a different stream on that device and keep a reference to the payload until the consumer completes. Convergence is tested on the device after each residual evaluation. A host check every `SolverOptions.check_every` updates decides when to compact or stop a tile. Finalization copies pressure diagnostics in bulk and returns device-resident fields and midpoint results.
 
 ```python
@@ -52,7 +54,7 @@ morphology = owner.to_radial_v1()
 print(owner.batch_profile.launch_widths)
 ```
 
-`BatchOptions` also accepts `tile_cases` and a `lane_policy` of `mask`, `compact`, or `regroup`. Profiling reports stream-event times by stage, observed case widths, and the number of convergence checks. Use `retain_histories=False` for compact sweeps and `memory_budget_bytes` with `reserve_bytes` to budget array workspace alongside a consumer. The estimate excludes the CUDA context, vendor workspace, and pool fragmentation.
+`BatchOptions` also accepts `tile_cases` and a `lane_policy` of `mask`, `compact`, or `regroup`. Profiling reports stream-event times by stage, observed case widths, and the number of convergence checks. `midpoint` covers the full stage, and the nested midpoint entries identify map construction, CSR application, warp merging, or the reference kernel. Use `retain_histories=False` for compact sweeps and `memory_budget_bytes` with `reserve_bytes` to budget array workspace alongside a consumer. The estimate excludes the CUDA context, vendor workspace, and pool fragmentation.
 
 ## Physical problems and extensions
 

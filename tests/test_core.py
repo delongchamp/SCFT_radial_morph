@@ -271,6 +271,47 @@ def test_cuda_factored_lanes_against_serial_and_under_forced_tiling():
             np.testing.assert_allclose(actual[key].get(), serial[key].get(), atol=3e-9)
 
 
+@pytest.mark.cuda
+def test_cuda_midpoint_dispatch_and_reference_parity():
+    import os
+    if os.environ.get("SCFT_TEST_CUDA") != "1":
+        pytest.skip("Set SCFT_TEST_CUDA=1 to run CUDA tests")
+    cp = pytest.importorskip("cupy")
+    cases = [sphere(case_id="shifted", first_midpoint_nm=-1.35, last_midpoint_nm=4.65),
+             sphere(case_id="a1", train_J=1.), sphere(case_id="b12", radius_nm=12., train_J=12.),
+             sphere(case_id="a6", train_J=6.), sphere(case_id="b0", radius_nm=12.)]
+    producer = cp.cuda.Stream(non_blocking=True)
+    common = dict(backend="cupy", precision="float64", stream=producer,
+                  retain_histories=False, reserve_bytes=4096)
+    auto = BatchOptions(tile_cases=3, profile=True)
+    original = replace(auto, midpoint="reference")
+    reference = solve_many(cases, **common, batch_options=original)
+    cached = solve_many(cases, **common, batch_options=auto)
+    budget = plan_memory(cases, batch_options=original, retain_histories=False,
+                         reserve_bytes=common["reserve_bytes"]).estimated_bytes
+    bounded = solve_many(cases, **common, batch_options=auto, memory_budget_bytes=budget)
+
+    assert reference.batch_profile.launch_widths["midpoint_reference"] == {3: 1, 2: 1}
+    assert cached.batch_profile.launch_widths["midpoint_map_build"] == {2: 1}
+    assert cached.batch_profile.launch_widths["midpoint_csr"] == {2: 2}
+    assert cached.batch_profile.launch_widths["midpoint_warp"] == {1: 1}
+    assert bounded.batch_profile.launch_widths["midpoint_warp"] == {3: 1, 2: 1}
+    assert "midpoint_map_build" not in bounded.batch_profile.launch_widths
+    assert cached.memory_plan.estimated_bytes > bounded.memory_plan.estimated_bytes == budget
+
+    expected = reference.to_radial_v1()
+    for owner in (cached, bounded):
+        actual = owner.to_radial_v1()
+        assert actual["case_ids"] == expected["case_ids"] == tuple(case.case_id for case in cases)
+        for key in ("r_nm", "phi", "M", "Grr", "Qrr"):
+            np.testing.assert_allclose(actual[key].get(), expected[key].get(), atol=2e-12, rtol=2e-12)
+        for actual, expected_case in zip(owner.cases, reference.cases, strict=True):
+            np.testing.assert_array_equal(actual.moments.supported.get(), expected_case.moments.supported.get())
+            for attr in ("discarded_mass", "represented_mass"):
+                np.testing.assert_allclose(getattr(actual.moments, attr).get(),
+                                           getattr(expected_case.moments, attr).get(), atol=3e-10, rtol=2e-12)
+
+
 def test_multiblock_json_round_trip():
     grid = RadialGrid(.2, 5)
     end = tuple(np.linspace(.1, .5, grid.cells))

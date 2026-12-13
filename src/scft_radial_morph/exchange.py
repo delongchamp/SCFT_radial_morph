@@ -9,6 +9,7 @@ from scipy.special import erfc
 
 from .backend import get_backend
 from .batch import BatchOptions, BatchProfile, Profiler, batch_key, retained_bytes, solve_shells, workspace_bytes
+from .midpoint import plan_midpoint
 from .observables import Moments, _moments
 from .physics import SphereContact
 from .problem import Block, Chain, ImposedDensity, Problem, RadialGrid, SolverOptions, Species, positive
@@ -175,7 +176,17 @@ def _plan(cases, problems, groups, serial, batch_options, retain_histories, rese
     plan = MemoryPlan(workspace, keep, output, reserve)
     if budget is not None and plan.estimated_bytes > budget:
         raise MemoryError(f"Estimated array storage with reserve is {plan.estimated_bytes} bytes")
-    return plan, widths
+    midpoints = {}
+    for key, indexes in groups.items():
+        pressure_bytes = workspace_bytes(key, widths[key])
+        available = None if budget is None else max(0, budget-fixed-pressure_bytes)
+        if batch_options.midpoint == "reference":
+            available = 0
+        midpoint = plan_midpoint(key, [cases[i] for i in indexes], [problems[i] for i in indexes],
+                                 widths[key], available)
+        workspace = max(workspace, pressure_bytes+midpoint.workspace_bytes)
+        midpoints[key] = midpoint
+    return replace(plan, workspace_bytes=workspace), widths, midpoints
 
 
 def _group_cases(cases, problems, batched):
@@ -263,7 +274,8 @@ def solve_many(cases: Sequence[Mapping[str, Any] | SphereCase], *, backend: str,
     if batched_groups:
         free = xp.cuda.runtime.memGetInfo()[0]
         budget = min(budget, free) if budget is not None else free * 3 // 4
-    plan, widths = _plan(inputs, problems, batched_groups, serial, config, retain_histories, reserve_bytes, budget)
+    plan, widths, midpoints = _plan(inputs, problems, batched_groups, serial, config, retain_histories,
+                                    reserve_bytes, budget)
     profiler = Profiler(ns, config.profile and bool(batched_groups))
     results: list[CaseResult | None] = [None] * len(inputs)
     warm = [None if not warm_starts else warm_starts.get(case.case_id) for case in inputs]
@@ -286,7 +298,8 @@ def solve_many(cases: Sequence[Mapping[str, Any] | SphereCase], *, backend: str,
     with ns.context():
         for key, indexes in batched_groups.items():
             solved = solve_shells(ns, key, [inputs[i] for i in indexes], [problems[i] for i in indexes],
-                                  [warm[i] for i in indexes], widths[key], config, retain_histories, profiler)
+                                  [warm[i] for i in indexes], widths[key], config, retain_histories, profiler,
+                                  midpoints[key])
             for i, row in zip(indexes, solved, strict=True):
                 results[i] = CaseResult(inputs[i], *row)
         for i in serial:
